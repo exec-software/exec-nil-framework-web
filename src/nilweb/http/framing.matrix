@@ -28,7 +28,8 @@ public wire-frame begin record
     field keeping as boolean
 end record
 
-counted-size begin record
+!!! Shared wire primitives used by the incremental response decoder.
+public counted-size begin record
     field valid as boolean
     field oversized as boolean
     field amount as number
@@ -39,7 +40,7 @@ frame-state receives status as number returns wire-frame begin paragraph
         consumed being 0, message being "", keeping being false
 end paragraph
 
-trim-ows receives input as text returns text begin paragraph
+public trim-ows receives input as text returns text begin paragraph
     variable first as number is 0
     variable after as number is nil.std.text::length with s being input
     repeat while first is less than after
@@ -77,7 +78,7 @@ is-token receives input as text returns boolean begin paragraph
     give true
 end paragraph
 
-valid-field-line receives line as text returns boolean begin paragraph
+public valid-field-line receives line as text returns boolean begin paragraph
     value colon is nil.std.text::index_of with s being line, needle being ":"
     when colon is less than 1 then give false end when
     value name is nil.std.text::substring with s being line, start being 0, length being colon
@@ -91,7 +92,7 @@ valid-field-line receives line as text returns boolean begin paragraph
     give true
 end paragraph
 
-bounded-size receives digits as text, radix as number, maximum as number returns counted-size begin paragraph
+public bounded-size receives digits as text, radix as number, maximum as number returns counted-size begin paragraph
     variable total as number is 0
     variable oversized as boolean is false
     value width is nil.std.text::length with s being digits
@@ -122,7 +123,7 @@ bounded-size receives digits as text, radix as number, maximum as number returns
 end paragraph
 
 !!! Validate ignored chunk extensions, including quoted values and escapes.
-valid-extensions receives input as text returns boolean begin paragraph
+public valid-extensions receives input as text returns boolean begin paragraph
     value width is nil.std.text::length with s being input
     variable index as number is 0
     repeat while index is less than width

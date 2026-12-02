@@ -1,0 +1,148 @@
+book nilweb.tests.response_framing
+
+read everything from nilweb.http.response_framing
+read crlf, field-value, has-field from nilweb.http.headers
+read everything from nilweb.tests.harness
+read nil.std.text
+
+sample-response receives body as text returns text begin paragraph
+    value eol is crlf with nothing
+    give "HTTP/1.1 103 Early Hints" plus eol plus "Link: </hint>; rel=preload" plus eol plus eol plus
+        "HTTP/1.1 201 Created" plus eol plus "Content-Type: text/event-stream" plus eol plus "Transfer-Encoding: Chunked" plus eol plus eol plus
+        "1; ignored=" plus quote plus "a;b" plus quote plus eol plus "A" plus eol plus
+        "4" plus eol plus body plus eol plus "0" plus eol plus "X-Trailer: discarded" plus eol plus eol plus "NEXT"
+end paragraph
+
+all-splits-pass returns boolean begin paragraph
+    value binary is "é" plus (nil.std.text::from_byte with 0) plus (nil.std.text::from_byte with 255)
+    value wire is sample-response with binary
+    value width is the length of wire
+    repeat for pivot from 0 to (width plus 1)
+        value decoder is make-response-decoder with 5
+        value first-bytes is nil.std.text::substring with wire, 0, pivot
+        value second-bytes is nil.std.text::substring with wire, pivot, width minus pivot
+        value first is feed-response with decoder, first-bytes
+        value second is feed-response with decoder, second-bytes
+        value done is finish-response with decoder
+        when first.failure does not equal "" or second.failure does not equal "" or done.failure does not equal "" then give no end when
+        when first.head-ready equals second.head-ready or done.head-ready or not done.complete then give no end when
+        when (first.body plus second.body) does not equal ("A" plus binary) then give no end when
+        when (first.surplus plus second.surplus) does not equal "NEXT" then give no end when
+        when second.status does not equal 201 or (field-value with second.fields, "content-type") does not equal "text/event-stream" then give no end when
+        when (has-field with second.fields, "link") or (has-field with second.fields, "x-trailer") then give no end when
+    end repeat
+    give yes
+end paragraph
+
+rejects receives wire as text returns boolean begin paragraph
+    value decoder is make-response-decoder with 10
+    value accepted is feed-response with decoder, wire
+    value next-batch is feed-response with decoder, "ignore this input"
+    give accepted.failure does not equal "" and accepted.failure equals next-batch.failure and not next-batch.complete
+end paragraph
+
+limits-pass returns boolean begin paragraph
+    variable data as text is "x"
+    repeat for index from 0 to 16
+        set data to data plus data
+    end repeat
+    value over-fragment is make-response-decoder with 0
+    when (feed-response with over-fragment, data plus "x").failure equals "" then give no end when
+
+    value over-line is make-response-decoder with 0
+    value wide-field is nil.std.text::substring with data, 0, 8193
+    when (feed-response with over-line, wide-field).failure equals "" then give no end when
+
+    value eol is crlf with nothing
+    value head-limit is make-response-decoder with 0
+    when (feed-response with head-limit, "HTTP/1.1 200 OK" plus eol).failure does not equal "" then give no end when
+    value long-field is "X: " plus (nil.std.text::substring with data, 0, 7997) plus eol
+    repeat for index from 0 to 8
+        when (feed-response with head-limit, long-field).failure does not equal "" then give no end when
+    end repeat
+    when (feed-response with head-limit, long-field).failure equals "" then give no end when
+
+    value trailer-limit is make-response-decoder with 0
+    value started-trailers is feed-response with trailer-limit, "HTTP/1.1 200 OK" plus eol plus
+        "Transfer-Encoding: chunked" plus eol plus eol plus "0" plus eol
+    when started-trailers.failure does not equal "" then give no end when
+    repeat for index from 0 to 2
+        when (feed-response with trailer-limit, long-field).failure does not equal "" then give no end when
+    end repeat
+    give (feed-response with trailer-limit, long-field).failure does not equal ""
+end paragraph
+
+public run-response-framing-tests returns nothing begin paragraph
+    evaluate section with title being "nilweb.http.response_framing"
+    evaluate is-true with label being "every split preserves final headers, binary chunks, trailers and surplus",
+        actual being (all-splits-pass with nothing)
+    value eol is crlf with nothing
+    value head is "HTTP/1.1 200 OK" plus eol
+    value chunked is head plus "Transfer-Encoding: chunked" plus eol plus eol
+
+    value fixed is make-response-decoder with 5
+    value first is feed-response with fixed, head plus "Content-Length: 5, 05" plus eol plus "content-length: 005" plus eol plus eol plus "he"
+    evaluate is-true with label being "a fixed-length body is delivered before completion",
+        actual being first.head-ready and first.status equals 200 and first.body equals "he" and not first.complete and first.failure equals ""
+    value last is feed-response with fixed, "lloNEXT"
+    evaluate is-true with label being "the fixed length consumes exactly its body",
+        actual being not last.head-ready and last.complete and last.body equals "llo" and last.surplus equals "NEXT" and last.failure equals ""
+
+    value close-delimited is make-response-decoder with 8
+    value close-head is feed-response with close-delimited, "HTTP/1.0 404 Not Found" plus eol plus eol plus "not"
+    value close-tail is feed-response with close-delimited, "found"
+    value close-eof is finish-response with close-delimited
+    evaluate is-true with label being "unframed HTTP/1 content streams and terminates at EOF",
+        actual being close-head.head-ready and close-head.status equals 404 and close-head.body equals "not" and not close-tail.complete
+            and close-tail.body equals "found" and close-eof.complete and close-eof.failure equals ""
+
+    value chunk-stream is make-response-decoder with 6
+    value early-chunk is feed-response with chunk-stream, chunked plus "6" plus eol plus "hello"
+    value end-chunk is feed-response with chunk-stream, "!" plus eol plus "0" plus eol plus eol
+    evaluate is-true with label being "a chunk yields bytes before the entire chunk has arrived",
+        actual being early-chunk.head-ready and not early-chunk.complete and early-chunk.body equals "hello" and end-chunk.body equals "!"
+            and end-chunk.complete and end-chunk.failure equals ""
+
+    value head-decoder is make-head-response-decoder with nothing
+    value head-only is feed-response with head-decoder, head plus "Content-Length: 9999999999999999999" plus eol plus eol plus "NEXT"
+    value not-modified is make-response-decoder with 0
+    value cached is feed-response with not-modified, "HTTP/1.1 304 Not Modified" plus eol plus "Content-Length: 10000" plus eol plus eol
+    value no-content is make-response-decoder with 0
+    value empty-response is feed-response with no-content, "HTTP/1.1 204 No Content" plus eol plus eol
+    evaluate is-true with label being "HEAD, 304 and 204 complete without a body",
+        actual being head-only.complete and head-only.body equals "" and head-only.surplus equals "NEXT" and head-only.failure equals ""
+            and cached.complete and cached.failure equals "" and empty-response.complete and empty-response.failure equals ""
+
+    value truncated is make-response-decoder with 5
+    value partial is feed-response with truncated, head plus "Content-Length: 5" plus eol plus eol plus "a"
+    value premature is finish-response with truncated
+    value unterminated is make-response-decoder with 10
+    value unclosed is feed-response with unterminated, chunked plus "0" plus eol
+    value malformed-eof is finish-response with unterminated
+    evaluate is-true with label being "premature EOF rejects missing fixed bytes or chunk termination",
+        actual being partial.body equals "a" and premature.failure does not equal "" and not premature.complete and unclosed.failure equals ""
+            and malformed-eof.failure does not equal "" and not malformed-eof.complete
+
+    evaluate is-true with label being "mixed length and transfer framing is rejected",
+        actual being (rejects with head plus "Content-Length: 0" plus eol plus "Transfer-Encoding: chunked" plus eol plus eol)
+    evaluate is-true with label being "conflicting repeated lengths are rejected",
+        actual being (rejects with head plus "Content-Length: 1, 2" plus eol plus eol)
+    evaluate is-true with label being "malformed numeric length is rejected",
+        actual being (rejects with head plus "Content-Length: +1" plus eol plus eol)
+    evaluate is-true with label being "unsupported transfer codings and upgrades are rejected",
+        actual being (rejects with head plus "Transfer-Encoding: gzip, chunked" plus eol plus eol)
+            and (rejects with "HTTP/1.1 101 Switching Protocols" plus eol plus eol)
+    evaluate is-true with label being "bare LF and obsolete folded headers are rejected",
+        actual being (rejects with "HTTP/1.1 200 OK" plus newline plus newline)
+            and (rejects with head plus "X-Field: value" plus eol plus " continuation" plus eol plus eol)
+    evaluate is-true with label being "a chunk uses exact CRLF and cannot redefine framing in trailers",
+        actual being (rejects with chunked plus "1" plus eol plus "a" plus newline)
+            and (rejects with chunked plus "0" plus eol plus "Content-Length: 2" plus eol plus eol)
+    evaluate is-true with label being "a malformed chunk extension rejects the response",
+        actual being (rejects with chunked plus "1; ext=" plus quote plus "unclosed" plus eol)
+    evaluate is-true with label being "fixed, chunked, and EOF-delimited bodies all enforce the caller's size limit",
+        actual being (rejects with head plus "Content-Length: 11" plus eol plus eol)
+            and (rejects with chunked plus "B" plus eol)
+            and (rejects with head plus eol plus "12345678901")
+    evaluate is-true with label being "fragments, header lines, header sections and trailers are bounded", actual being (limits-pass with nothing)
+end paragraph
