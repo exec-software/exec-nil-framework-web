@@ -62,6 +62,32 @@ interpreter consumer: native
 text does not yet provide the binary-string contract needed by this response
 layer.
 
+## Loopback HTTP client
+
+`nilweb.http.client` sends one HTTP/1.1 request per connection to
+`127.0.0.1`. Start it with `start-client(port, method, target, fields, body,
+timeout-ms)`, then call `poll-client(client)` from the application's event loop.
+The client opens its own nonblocking socket and leaves the server's watch set
+and ready queue available to the server. Each poll transfers at most 64 KiB
+in each direction. The deadline covers the handshake and subsequent transfers.
+
+A poll yields `pending`, `bytes`, `eof`, `error`, or `cancelled`. For HTTP
+framing, feed the raw bytes to `nilweb.http.response_framing` and notify it on
+EOF. For an event stream, feed the response decoder's body bytes to
+`nilweb.http.sse`. After the response decoder reports completion, call
+`cancel-client` to release the socket immediately. The client enforces a
+1 MiB request cap, owns the Host and framing headers, and supports GET, HEAD,
+and POST. It opens no other addresses and follows no redirects.
+
+This module requires an interpreter that provides
+`nil.std.net.begin_numeric_connect`, `nil.std.net.poll_connect`, and
+`nil.std.datetime.monotonic_milliseconds`. The independent real-wire test
+runs the client with both textual and binary NIL.
+
+```sh
+python3 tests/test_http_client.py PATH_TO_NILCOMPILER PATH_TO_NILINTERPRETER PATH_TO_NILSTD
+```
+
 ## Concurrency
 
 An event loop, not a connection at a time. `poll` says which sockets can be

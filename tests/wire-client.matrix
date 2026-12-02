@@ -1,0 +1,136 @@
+book nilweb.http.wire-client
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.net.socket
+read nil.std.system.std_sys
+read nil.std.threading
+read everything from nilweb.http.client
+read everything from nilweb.http.headers
+
+validation-checks returns boolean begin paragraph
+    value empty is no-headers with nothing
+    value lf-in-target is make-client-request with 5000, "GET", "/path" plus newline, empty, ""
+    value remote-target is make-client-request with 5000, "GET", "http://localhost/", empty, ""
+    value malformed-escape is make-client-request with 5000, "GET", "/path?param=%a", empty, ""
+    value escaped-target is make-client-request with 5000, "GET", "/path?param=%20", empty, ""
+    value bad-method is make-client-request with 5000, "CONNECT", "/", empty, ""
+    value framed-get is make-client-request with 5000, "GET", "/", empty, "body"
+    value bad-name is add-field with empty, "Bad Name", "value"
+    value split-value is add-field with empty, "Custom", "value" plus newline plus "Host: elsewhere"
+    value reserved is add-field with empty, "content-LENGTH", "0"
+    value bad-field-request is make-client-request with 5000, "GET", "/", bad-name, ""
+    value split-request is make-client-request with 5000, "GET", "/", split-value, ""
+    value reserved-request is make-client-request with 5000, "POST", "/", reserved, "body"
+    give (lf-in-target.is-error with nothing) and (remote-target.is-error with nothing)
+        and (malformed-escape.is-error with nothing) and (escaped-target.is-ok with nothing)
+        and (bad-method.is-error with nothing) and (framed-get.is-error with nothing)
+        and (bad-field-request.is-error with nothing) and (split-request.is-error with nothing)
+        and (reserved-request.is-error with nothing)
+end paragraph
+
+transfer receives port as number, watch-port as number returns number begin paragraph
+    !!! The client drives its own socket while a different listener is watched
+    !!! and its event is already queued in the interpreter.
+    value opened is nil.std.net::listen with "127.0.0.1", watch-port, 4
+    when opened.is-error with nothing then give 30 end when
+    value watched is opened.unwrap with nothing
+    evaluate nil.std.net::watch with watched, nil.std.net::ready_readable
+    value sentinel is nil.std.net::connect with "127.0.0.1", watch-port
+    when sentinel.is-error with nothing then give 31 end when
+    value queued is nil.std.net::wait with 500
+    when (queued.is-error with nothing) or ((queued.unwrap with nothing) equals 0) then give 32 end when
+
+    value headers is add-field with (no-headers with nothing), "Content-Type", "application/octet-stream"
+    variable payload as text is "é"
+    repeat for index from 0 to 17
+        set payload to payload plus payload
+    end repeat
+    value opened-client is start-client with port, "POST", "/echo?example=1", headers, payload, 6000
+    when opened-client.is-error with nothing then
+        say opened-client.unwrap-error with nothing
+        give 33
+    end when
+    value client is opened-client.unwrap with nothing
+    evaluate poll-client with client
+    value queued-event is nil.std.net::next_ready with nothing
+    when (nil.std.net::watch_count with nothing) does not equal 1 or (queued-event.is-error with nothing)
+        or ((nil.std.net::ready_handle with (queued-event.unwrap with nothing)) does not equal watched) then give 34 end when
+    evaluate nil.std.net::close with (sentinel.unwrap with nothing)
+    evaluate nil.std.net::close with watched
+
+    variable response as text is ""
+    repeat forever
+        value next-part is poll-client with client
+        consider next-part.kind
+            when "bytes" then begin block
+                when (the length of next-part.bytes) is greater than 65536 then give 35 end when
+                set response to response plus next-part.bytes
+            end block
+            when "eof" then stop repeating
+            when "pending" then evaluate sleep-ms with 2
+            otherwise begin block
+                say next-part.complaint
+                give 36
+            end block
+        end consider
+    end repeat
+    value ending is crlf with nothing
+    when response does not equal ("HTTP/1.1 200 OK" plus ending plus "Content-Length: 6" plus ending
+        plus ending plus "édata") or client.live or (nil.std.net::is_open with client.handle) then give 37 end when
+    when (poll-client with client).kind does not equal "eof" then give 38 end when
+    say "transfer"
+    give 0
+end paragraph
+
+observe-end receives behavior as text, port as number returns number begin paragraph
+    value duration is when behavior equals "deadline" give 450 otherwise give 2500 end when
+    value started is nil.std.datetime::monotonic_milliseconds with nothing
+    value opening is start-client with port, "GET", "/", (no-headers with nothing), "", duration
+    when opening.is-error with nothing then
+        when behavior equals "refused" then
+            say behavior
+            give 0
+        end when
+        say opening.unwrap-error with nothing
+        give 40
+    end when
+    value client is opening.unwrap with nothing
+    repeat forever
+        value polled is poll-client with client
+        when polled.kind equals "pending" then
+            when behavior equals "cancelled" and not client.connecting then
+                evaluate cancel-client with client
+                evaluate cancel-client with client
+                when (poll-client with client).kind does not equal "cancelled" then give 41 end when
+                stop repeating
+            end when
+            evaluate sleep-ms with 2
+            continue repeating
+        end when
+        when polled.kind does not equal "error" or behavior equals "cancelled" then
+            say polled.kind plus ": " plus polled.complaint
+            give 42
+        end when
+        value elapsed is (nil.std.datetime::monotonic_milliseconds with nothing) minus started
+        when behavior equals "deadline" and
+            (polled.complaint does not equal "HTTP client request deadline expired." or elapsed is less than duration)
+            then give 43 end when
+        when behavior equals "refused" and polled.complaint equals "HTTP client request deadline expired." then give 44 end when
+        stop repeating
+    end repeat
+    when client.live or (nil.std.net::is_open with client.handle) then give 45 end when
+    say behavior
+    give 0
+end paragraph
+
+main returns number begin paragraph
+    when not (validation-checks with nothing) then give 10 end when
+    value behavior is nil.std.system::arg with 0
+    value port is (nil.std.system::arg with 1) becomes number
+    when behavior equals "transfer" then
+        value watch-port is (nil.std.system::arg with 2) becomes number
+        give transfer with port, watch-port
+    end when
+    give observe-end with behavior, port
+end paragraph
