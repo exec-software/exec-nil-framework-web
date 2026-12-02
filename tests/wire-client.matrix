@@ -4,6 +4,7 @@ read everything from nil.std.core
 read nil.std.datetime.std_time
 read nil.std.net.socket
 read nil.std.system.std_sys
+read nil.std.text
 read nil.std.threading
 read everything from nilweb.http.client
 read everything from nilweb.http.headers
@@ -22,11 +23,19 @@ validation-checks returns boolean begin paragraph
     value bad-field-request is make-client-request with 5000, "GET", "/", bad-name, ""
     value split-request is make-client-request with 5000, "GET", "/", split-value, ""
     value reserved-request is make-client-request with 5000, "POST", "/", reserved, "body"
+    value https-default is make-https-request with "models.example", 443, "GET", "/v1/models", empty, ""
+    value https-ipv6 is make-https-request with "::1", 9443, "GET", "/v1/models", empty, ""
+    value https-invalid is make-https-request with "models.example" plus newline, 443, "GET", "/", empty, ""
+    value fake-host is add-field with empty, "HOST", "example.invalid"
+    value https-host-override is make-https-request with "models.example", 443, "GET", "/", fake-host, ""
     give (lf-in-target.is-error with nothing) and (remote-target.is-error with nothing)
         and (malformed-escape.is-error with nothing) and (escaped-target.is-ok with nothing)
         and (bad-method.is-error with nothing) and (framed-get.is-error with nothing)
         and (bad-field-request.is-error with nothing) and (split-request.is-error with nothing)
         and (reserved-request.is-error with nothing)
+        and (https-invalid.is-error with nothing) and (https-host-override.is-error with nothing)
+        and (nil.std.text::contains with (https-default.unwrap with nothing), ("Host: models.example" plus (crlf with nothing)))
+        and (nil.std.text::contains with (https-ipv6.unwrap with nothing), "Host: [::1]:9443")
 end paragraph
 
 transfer receives port as number, watch-port as number returns number begin paragraph
