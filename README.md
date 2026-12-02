@@ -156,6 +156,23 @@ responses, preserved-timestamp edits, filesystem links and the size cap.
 half-close and deadlines. Both use bounded, owned loopback servers and verify
 cleanup; `scripts/test-platform.py` runs the complete platform campaign.
 
+### Decoding event streams
+
+`nilweb.http.sse` reads a transfer-decoded UTF-8 response body incrementally.
+Create a decoder with `make-sse-decoder`, pass fragments to `feed-sse`, and
+call `finish-sse` at EOF. Each successful call returns completed events in
+wire order, with their event names, data, and last event IDs. Line endings,
+UTF-8 code points, and the initial BOM can cross fragment boundaries. Empty
+lines dispatch complete events, and EOF discards an unfinished event. The
+decoder records a bounded retry hint and leaves reconnection to the caller.
+
+Fragments and lines are limited to 64 KiB each. Buffered data fields are
+limited to 256 KiB including their line terminators. Malformed UTF-8 or a
+limit violation closes the decoder and discards that call's events while
+preserving metadata from successful calls. HTTP framing, TLS, timeouts,
+and event delivery remain the consumer's responsibility. The line and field
+rules follow the [HTML Standard](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
+
 ### This used to say the opposite
 
 The first version of this framework had no server and this section explained
