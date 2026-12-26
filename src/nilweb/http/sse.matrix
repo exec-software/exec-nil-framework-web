@@ -1,0 +1,228 @@
+book nilweb.http.sse
+
+read everything from nil.std.core
+read nil.std.text
+
+!!! Incremental parser for an already transfer-decoded UTF-8 event stream.
+!!! See the HTML Standard, sections 9.2.5 and 9.2.6. The caller owns transport,
+!!! deadlines, reconnection, and the decision to accept any particular event.
+public sse-event begin record
+    field name as text
+    field data as text
+    field last-event-id as text
+end record
+
+public sse-decoder begin record
+    field last-event-id as text
+    field retry-milliseconds as number
+    field pending-id as text
+    field pending-name as text
+    field pending-data as array of text
+    field data-bytes as number
+    field pending-line as array of text
+    field line-bytes as number
+    field first-line as boolean
+    field after-cr as boolean
+    field open as boolean
+    field utf8-remaining as number
+    field utf8-minimum as number
+    field utf8-maximum as number
+end record
+
+public make-sse-decoder returns sse-decoder begin paragraph
+    give build sse-decoder with last-event-id being "", retry-milliseconds being minus 1,
+        pending-id being "", pending-name being "", pending-data being [], data-bytes being 0,
+        pending-line being [], line-bytes being 0, first-line being yes, after-cr being no, open being yes,
+        utf8-remaining being 0, utf8-minimum being 128, utf8-maximum being 191
+end paragraph
+
+join-parts receives fragments as array of text returns text begin paragraph
+    when (the length of fragments) equals 0 then give "" end when
+    variable parts is fragments
+    repeat while (the length of parts) is greater than 1
+        variable combined as array of text is []
+        variable index as number is 0
+        repeat while index is less than (the length of parts)
+            when index plus 1 is less than (the length of parts) then
+                append ((parts at index) plus (parts at (index plus 1))) to combined
+            otherwise
+                append (parts at index) to combined
+            end when
+            set index to index plus 2
+        end repeat
+        set parts to combined
+    end repeat
+    give parts at 0
+end paragraph
+
+accept-utf8-byte receives decoder as sse-decoder, octet as number returns boolean begin paragraph
+    when decoder.utf8-remaining is greater than 0 then
+        when octet is less than decoder.utf8-minimum or octet is greater than decoder.utf8-maximum then give no end when
+        set decoder.utf8-remaining to decoder.utf8-remaining minus 1
+        set decoder.utf8-minimum to 128
+        set decoder.utf8-maximum to 191
+    otherwise when octet is at least 194 and octet is at most 223 then
+        set decoder.utf8-remaining to 1
+    otherwise when octet is at least 224 and octet is at most 239 then
+        set decoder.utf8-remaining to 2
+        when octet equals 224 then set decoder.utf8-minimum to 160 end when
+        when octet equals 237 then set decoder.utf8-maximum to 159 end when
+    otherwise when octet is at least 240 and octet is at most 244 then
+        set decoder.utf8-remaining to 3
+        when octet equals 240 then set decoder.utf8-minimum to 144 end when
+        when octet equals 244 then set decoder.utf8-maximum to 143 end when
+    otherwise when octet is at least 128 then
+        give no
+    end when
+    give yes
+end paragraph
+
+append-line-part receives decoder as sse-decoder, block as text, start as number, ending as number returns boolean begin paragraph
+    value amount is ending minus start
+    when amount plus decoder.line-bytes is greater than 65536 then give no end when
+    when amount is greater than 0 then
+        append (nil.std.text::substring with block, start, amount) to decoder.pending-line
+        set decoder.line-bytes to decoder.line-bytes plus amount
+    end when
+    give yes
+end paragraph
+
+retry-delay receives digits as text returns number begin paragraph
+    value width is the length of digits
+    when width equals 0 then give minus 1 end when
+    variable milliseconds as number is 0
+    repeat for offset from 0 to width
+        value digit is (nil.std.text::byte_at with digits, offset) minus 48
+        when digit is less than 0 or digit is greater than 9 then give minus 1 end when
+        set milliseconds to milliseconds times 10 plus digit
+        when milliseconds is greater than 2147483647 then give minus 1 end when
+    end repeat
+    give milliseconds
+end paragraph
+
+dispatch-event receives decoder as sse-decoder returns Option of sse-event begin paragraph
+    set decoder.last-event-id to decoder.pending-id
+    value name is when decoder.pending-name equals "" give "message" otherwise give decoder.pending-name end when
+    set decoder.pending-name to ""
+    when decoder.data-bytes equals 0 then give Option.None end when
+    value buffered is join-parts with decoder.pending-data
+    value payload is nil.std.text::substring with buffered, 0, decoder.data-bytes minus 1
+    set decoder.pending-data to []
+    set decoder.data-bytes to 0
+    give Option.Some holding (build sse-event with name being name, data being payload, last-event-id being decoder.last-event-id)
+end paragraph
+
+process-line receives decoder as sse-decoder returns Result of Option of sse-event, text begin paragraph
+    variable line is join-parts with decoder.pending-line
+    set decoder.pending-line to []
+    set decoder.line-bytes to 0
+    when decoder.first-line then
+        set decoder.first-line to no
+        value bom is (nil.std.text::from_byte with 239) plus (nil.std.text::from_byte with 187) plus (nil.std.text::from_byte with 191)
+        when nil.std.text::starts_with with line, bom then
+            set line to nil.std.text::substring with line, 3, (the length of line) minus 3
+        end when
+    end when
+    when line equals "" then give Result.Ok holding (dispatch-event with decoder) end when
+    value colon is nil.std.text::index_of with line, ":"
+    when colon equals 0 then give Result.Ok holding Option.None end when
+    variable name is line
+    variable contents as text is ""
+    when colon is at least 0 then
+        set name to nil.std.text::substring with line, 0, colon
+        variable start is colon plus 1
+        when (nil.std.text::byte_at with line, start) equals 32 then set start to start plus 1 end when
+        set contents to nil.std.text::substring with line, start, (the length of line) minus start
+    end when
+    consider name
+        when "data" then begin block
+            value width is (the length of contents) plus 1
+            when decoder.data-bytes plus width is greater than 262144 then
+                give Result.Error holding "SSE data exceeds 256 KiB."
+            end when
+            append (contents plus newline) to decoder.pending-data
+            set decoder.data-bytes to decoder.data-bytes plus width
+        end block
+        when "event" then set decoder.pending-name to contents
+        when "id" then begin block
+            when (nil.std.text::index_of with contents, (nil.std.text::from_byte with 0)) is less than 0 then
+                set decoder.pending-id to contents
+            end when
+        end block
+        when "retry" then begin block
+            value delay is retry-delay with contents
+            when delay is at least 0 then set decoder.retry-milliseconds to delay end when
+        end block
+        otherwise begin block end block
+    end consider
+    give Result.Ok holding Option.None
+end paragraph
+
+!!! EOF or a parsing error drops the unfinished event. Re-opening uses a fresh
+!!! decoder; a caller can still read the last committed event ID and retry hint.
+public finish-sse receives decoder as sse-decoder returns nothing begin paragraph
+    set decoder.open to no
+    set decoder.pending-data to []
+    set decoder.pending-line to []
+    set decoder.pending-name to ""
+    set decoder.pending-id to decoder.last-event-id
+    set decoder.data-bytes to 0
+    set decoder.line-bytes to 0
+end paragraph
+
+reject-fragment receives decoder as sse-decoder, previous-id as text, previous-retry as number,
+    failure as text returns Result of array of sse-event, text begin paragraph
+    set decoder.last-event-id to previous-id
+    set decoder.retry-milliseconds to previous-retry
+    evaluate finish-sse with decoder
+    give Result.Error holding failure
+end paragraph
+
+!!! Accept a fragment of at most 64 KiB. An invalid fragment terminates the
+!!! decoder without returning any events from that call. Earlier batches stand.
+public feed-sse receives decoder as sse-decoder, fragment as text returns Result of array of sse-event, text begin paragraph
+    when not decoder.open then give Result.Error holding "SSE decoder is closed." end when
+    value width is the length of fragment
+    value previous-id is decoder.last-event-id
+    value previous-retry is decoder.retry-milliseconds
+    when width is greater than 65536 then
+        give reject-fragment with decoder, previous-id, previous-retry, "SSE input fragment exceeds 64 KiB."
+    end when
+    variable events as array of sse-event is []
+    variable offset as number is 0
+    repeat while offset is less than width
+        variable amount as number is 1024
+        when width minus offset is less than amount then set amount to width minus offset end when
+        value block is nil.std.text::substring with fragment, offset, amount
+        variable line-start as number is 0
+        repeat for index from 0 to amount
+            value octet is nil.std.text::byte_at with block, index
+            when not (accept-utf8-byte with decoder, octet) then
+                give reject-fragment with decoder, previous-id, previous-retry, "SSE requires valid UTF-8."
+            end when
+            when decoder.after-cr and octet equals 10 then
+                set line-start to index plus 1
+            otherwise when octet equals 13 or octet equals 10 then
+                when not (append-line-part with decoder, block, line-start, index) then
+                    give reject-fragment with decoder, previous-id, previous-retry, "SSE line exceeds 64 KiB."
+                end when
+                consider process-line with decoder
+                    when Result.Error holding _ then give reject-fragment with decoder, previous-id, previous-retry, "SSE data exceeds 256 KiB."
+                    when Result.Ok holding found then begin block
+                        consider found
+                            when Option.Some holding delivered then append delivered to events
+                            otherwise begin block end block
+                        end consider
+                    end block
+                end consider
+                set line-start to index plus 1
+            end when
+            set decoder.after-cr to octet equals 13
+        end repeat
+        when not (append-line-part with decoder, block, line-start, amount) then
+            give reject-fragment with decoder, previous-id, previous-retry, "SSE line exceeds 64 KiB."
+        end when
+        set offset to offset plus amount
+    end repeat
+    give Result.Ok holding events
+end paragraph

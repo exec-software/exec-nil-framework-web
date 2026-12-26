@@ -120,3 +120,57 @@ Malformed requests use a dash for the request line. Buffers flush while
 idle or at 64 lines. Use `flush-now` before a controlled shutdown. A failed
 write discards the batch and increments `dropped-count`. Abrupt process
 termination can lose buffered lines.
+
+## Outbound HTTP and HTTPS
+
+The [client](../src/nilweb/http/client.matrix) sends one HTTP/1.1 request
+per connection. It supports GET, HEAD, and POST, owns the Host and framing
+headers, caps the request at 1 MiB, and follows no redirects.
+
+- `start-client(port, method, target, fields, body, timeout-ms)` connects
+  to `127.0.0.1` over plain HTTP.
+- `start-https-client(host, port, method, target, fields, body, ca-file, timeout-ms)`
+  resolves the host and verifies the certificate against the original
+  host name or IP address. Choose a trusted destination in the application.
+  Pass an empty `ca-file` for OpenSSL’s default trust paths or a PEM file
+  for explicit trust roots.
+
+Use an interpreter with nonblocking numeric connections, asynchronous
+resolution, and a monotonic clock. HTTPS also requires the TLS-enabled
+Linux interpreter. The server workflow’s SDK pin covers the server tests.
+Check that your SDK provides `nil.std.net.begin_tls` and `poll_tls` before
+building a client.
+
+Call `poll-client(client)` from the event loop. Each poll transfers up to
+64 KiB in each direction without changing the server’s watch set or ready
+queue. The deadline covers connection setup and transfers. Polls report
+`pending`, `bytes`, `eof`, `error`, or `cancelled`. Call `cancel-client`
+to release the socket when the response finishes or you stop reading.
+
+Use [response framing](../src/nilweb/http/response_framing.matrix) to
+separate the headers, body, and surplus bytes. Start with
+`make-response-decoder(body-limit)` or `make-head-response-decoder()` for
+HEAD. Pass raw fragments to `feed-response` and signal EOF with
+`finish-response`. Check each batch for a failure before consuming its body.
+
+To exercise loopback HTTP with textual and binary NIL, set `NIL_SDK` to a
+packaged SDK and run this command from the repository root.
+
+```sh
+python3 tests/test_http_client.py "$NIL_SDK/nilcompiler" "$NIL_SDK/nilinterpreter" "$NIL_SDK/nilstd"
+```
+
+### Server-sent events
+
+Create a decoder with [`make-sse-decoder`](../src/nilweb/http/sse.matrix)
+and pass transfer-decoded UTF-8 body fragments to `feed-sse`. Each successful
+call returns completed events in wire order with names, data, and last event
+IDs. Line endings, UTF-8 code points, and the initial byte order mark can
+span fragments. A blank line dispatches a complete event. At EOF,
+`finish-sse` drops any unfinished event. The decoder records a bounded retry
+hint. The application handles reconnection and delivery.
+
+Fragments and lines are limited to 64 KiB each. Buffered data fields are
+limited to 256 KiB including line terminators. Malformed UTF-8 or a limit
+violation closes the decoder and discards that call’s events. Metadata from
+successful calls remains available. See the [HTML event stream rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).

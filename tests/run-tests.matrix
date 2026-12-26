@@ -7,6 +7,8 @@ read everything from nilweb.tests.harness
 read everything from nilweb.tests.sha256
 read everything from nilweb.tests.static_http
 read everything from nilweb.tests.framing
+read run-response-framing-tests from nilweb.tests.response_framing
+read everything from nilweb.tests.sse
 read nil.std.core
 read nil.std.text
 read everything from nilweb.text.scan
@@ -1525,6 +1527,8 @@ main returns number begin paragraph
     evaluate middleware-tests with nothing
     evaluate listener-tests with nothing
     evaluate run-framing-tests with nothing
+    evaluate run-response-framing-tests with nothing
+    evaluate run-sse-tests with nothing
     evaluate clock-tests with nothing
     evaluate log-tests with nothing
     evaluate config-tests with nothing

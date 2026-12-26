@@ -1,0 +1,106 @@
+book nilweb.tests.sse
+
+read everything from nilweb.http.sse
+read everything from nilweb.tests.harness
+read nil.std.text
+
+cr returns text begin paragraph
+    give nil.std.text::from_byte with 13
+end paragraph
+
+sample returns text begin paragraph
+    value carriage is cr with nothing
+    value bom is (nil.std.text::from_byte with 239) plus (nil.std.text::from_byte with 187) plus (nil.std.text::from_byte with 191)
+    value nul is nil.std.text::from_byte with 0
+    give bom plus ": heartbeat" plus carriage plus newline plus
+        "id: résumé" plus carriage plus "retry: 1400" plus newline plus "event: delta" plus carriage plus newline plus
+        "data: café 🌱" plus newline plus "data:  second" plus carriage plus newline plus carriage plus newline plus
+        "event: unused" plus newline plus newline plus
+        "retry: 2147483648" plus newline plus "id: bad" plus nul plus "id" plus newline plus
+        "Data: unknown field" plus newline plus "data" plus newline plus newline plus
+        "id" plus newline plus newline plus "data: [DONE]" plus newline plus newline plus
+        "id: uncommitted" plus newline plus "data: incomplete" plus newline
+end paragraph
+
+check-batch receives decoder as sse-decoder, events as array of sse-event returns boolean begin paragraph
+    when (the length of events) does not equal 3 then give no end when
+    value first is events at 0
+    value second is events at 1
+    value third is events at 2
+    give first.name equals "delta" and first.data equals ("café 🌱" plus newline plus " second") and first.last-event-id equals "résumé" and
+        second.name equals "message" and second.data equals "" and second.last-event-id equals "résumé" and
+        third.name equals "message" and third.data equals "[DONE]" and third.last-event-id equals "" and
+        decoder.last-event-id equals "" and decoder.retry-milliseconds equals 1400
+end paragraph
+
+all-splits-pass returns boolean begin paragraph
+    value wire is sample with nothing
+    value width is the length of wire
+    repeat for pivot from 0 to (width plus 1)
+        value decoder is make-sse-decoder with nothing
+        value left is nil.std.text::substring with wire, 0, pivot
+        value right is nil.std.text::substring with wire, pivot, width minus pivot
+        value first is feed-sse with decoder, left
+        value second is feed-sse with decoder, right
+        when first.is-error with nothing or second.is-error with nothing then give no end when
+        variable events is first.unwrap with nothing
+        repeat for each item in (second.unwrap with nothing)
+            append item to events
+        end repeat
+        evaluate finish-sse with decoder
+        when not (check-batch with decoder, events) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+limits-pass returns boolean begin paragraph
+    variable data as text is "x"
+    repeat for offset from 0 to 16
+        set data to data plus data
+    end repeat
+    value fragmented is make-sse-decoder with nothing
+    value line-at-limit is feed-sse with fragmented, data
+    when line-at-limit.is-error with nothing then give no end when
+    value line-over-limit is feed-sse with fragmented, "x"
+    when not (line-over-limit.is-error with nothing) or fragmented.open then give no end when
+    value oversized is make-sse-decoder with nothing
+    value fragment-over-limit is feed-sse with oversized, data plus "x"
+    when not (fragment-over-limit.is-error with nothing) or oversized.open then give no end when
+
+    value pending is make-sse-decoder with nothing
+    value content is nil.std.text::substring with data, 0, 32768
+    repeat for offset from 0 to 7
+        when (feed-sse with pending, "data:" plus content plus newline).is-error with nothing then give no end when
+    end repeat
+    value event-over-limit is feed-sse with pending, "data:" plus content plus newline
+    give (event-over-limit.is-error with nothing) and not pending.open
+end paragraph
+
+public run-sse-tests returns nothing begin paragraph
+    evaluate section with title being "nilweb.http.sse"
+    evaluate is-true with label being "every boundary preserves CRLF, BOM, Unicode, metadata, and event framing",
+        actual being (all-splits-pass with nothing)
+    value one-byte is make-sse-decoder with nothing
+    value wire is sample with nothing
+    variable events as array of sse-event is []
+    repeat for offset from 0 to (the length of wire)
+        value fragment is nil.std.text::substring with wire, offset, 1
+        value parsed is feed-sse with one-byte, fragment
+        repeat for each item in (parsed.unwrap with nothing)
+            append item to events
+        end repeat
+    end repeat
+    evaluate finish-sse with one-byte
+    evaluate is-true with label being "single-byte fragments do not buffer away completed events", actual being (check-batch with one-byte, events)
+    value after-eof is feed-sse with one-byte, newline
+    evaluate is-true with label being "EOF drops the incomplete event and closes decoder", actual being (after-eof.is-error with nothing)
+
+    value invalid is make-sse-decoder with nothing
+    value malformed is (nil.std.text::from_byte with 237) plus (nil.std.text::from_byte with 160) plus (nil.std.text::from_byte with 128)
+    value valid is feed-sse with invalid, "id: previous" plus newline plus "retry: 300" plus newline plus "data: event" plus newline plus newline
+    evaluate is-true with label being "valid input commits the completed event and metadata", actual being (valid.is-ok with nothing) and invalid.last-event-id equals "previous"
+    value rejected is feed-sse with invalid, "id: rejected" plus newline plus "retry: 200" plus newline plus "data: event" plus newline plus newline plus malformed
+    evaluate is-true with label being "UTF-8 surrogate encodings reject the whole fragment", actual being (rejected.is-error with nothing) and not invalid.open
+    evaluate is-true with label being "a rejected fragment preserves prior submitted metadata", actual being invalid.last-event-id equals "previous" and invalid.retry-milliseconds equals 300
+    evaluate is-true with label being "fragment, line, and aggregate event storage are bounded", actual being (limits-pass with nothing)
+end paragraph
