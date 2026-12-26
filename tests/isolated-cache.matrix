@@ -1,0 +1,35 @@
+!!! Run on the VM against a private, writable copy of the template tree.
+!!! The native test is a separate entry point so it never links the cache.
+book nilweb.tests.isolated_cache
+
+read nil.std.core
+read nil.std.io.file
+read nil.std.testing
+read nil.std.text
+read everything from nilweb.template.context
+read everything from nilweb.template.render
+
+main returns number begin paragraph
+    value page is with-value with page-data being (empty-context with nothing), name being "site", content being "cached"
+    evaluate freeze-cache with frozen being true
+    value first is render-isolated with name being "page.nilhtml", page-data being page, root being "private-templates"
+    expect first.rendered
+    expect (cached-count with nothing) equals 0
+    value cached is render-file with name being "page.nilhtml", page-data being page, root being "private-templates"
+    expect cached.rendered
+    expect cached.text-out equals first.text-out
+    expect (nil.std.text::contains with s being cached.text-out, needle being "<nav>cached</nav>")
+    expect (cached-count with nothing) equals 3
+
+    value updated is nil.std.io::write_text with path being "private-templates/partials/nav.nilhtml", content being "<nav>new</nav>"
+    expect (require-ok of boolean, text with updated, "update private partial")
+    value fresh is render-isolated with name being "page.nilhtml", page-data being page, root being "private-templates"
+    expect fresh.rendered
+    expect (nil.std.text::contains with s being fresh.text-out, needle being "<nav>new</nav>")
+    value frozen is render-file with name being "page.nilhtml", page-data being page, root being "private-templates"
+    expect frozen.rendered
+    expect frozen.text-out equals cached.text-out
+    expect (cached-count with nothing) equals 3
+    say "Template cache isolation checks passed"
+    give 0
+end paragraph

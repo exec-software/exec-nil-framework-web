@@ -251,10 +251,27 @@ stamp-of receives path as text returns number begin paragraph
 end paragraph
 
 
-cache-slot-of receives path as text returns number begin paragraph
+!!! Each traversal has a root and a cache policy. Only the server entry
+!!! points take a reference to the shared array. An isolated render cannot
+!!! populate it or obtain stale partials from a previously frozen cache.
+render-files begin record
+    field root as text
+    field entries as array of cached-template
+    field frozen as boolean
+    field retain as boolean
+end record
+
+
+server-files receives root as text returns render-files begin paragraph
+    give build render-files with root being root, entries being nilweb.template.render::cache-store,
+        frozen being nilweb.template.render::cache-is-frozen, retain being true
+end paragraph
+
+
+cache-slot-of receives path as text, entries as array of cached-template returns number begin paragraph
     variable index as number is 0
-    repeat while index is less than the length of nilweb.template.render::cache-store
-        value one is nilweb.template.render::cache-store at index
+    repeat while index is less than the length of entries
+        value one is entries at index
         when one.live and one.path equals path then
             give index
         end when
@@ -275,6 +292,13 @@ end record
 
 
 public prepare receives name as text, root as text returns prepared begin paragraph
+    give prepare-file with name being name, files being (server-files with root being root)
+end paragraph
+
+
+prepare-file receives name as text, files as render-files returns prepared begin paragraph
+    value root is files.root
+    variable entries is files.entries
     variable none-yet as array of template-token is []
     value guarded is guard-name with name being name
     when not (guarded equals "") then
@@ -283,10 +307,10 @@ public prepare receives name as text, root as text returns prepared begin paragr
     end when
     value path is when root equals "" give name otherwise give root plus "/" plus name end when
 
-    value slot is cache-slot-of with path being path
+    value slot is cache-slot-of with path being path, entries being entries
     when slot is at least 0 then
-        value held is nilweb.template.render::cache-store at slot
-        value still-good is nilweb.template.render::cache-is-frozen
+        value held is entries at slot
+        value still-good is files.frozen
             or (stamp-of with path being path) equals held.stamped-at
         when still-good then
             give build prepared with tokens being held.tokens, layout being held.layout,
@@ -301,12 +325,14 @@ public prepare receives name as text, root as text returns prepared begin paragr
     end when
     value tokens is tokenize with source being loaded.text-out
     value layout is first-layout with tokens being tokens
-    value fresh is build cached-template with path being path, tokens being tokens,
-        layout being layout, stamped-at being (stamp-of with path being path), live being true
-    when slot is at least 0 then
-        set nilweb.template.render::cache-store at slot to fresh
-    otherwise
-        append fresh to nilweb.template.render::cache-store
+    when files.retain then
+        value fresh is build cached-template with path being path, tokens being tokens,
+            layout being layout, stamped-at being (stamp-of with path being path), live being true
+        when slot is at least 0 then
+            set entries at slot to fresh
+        otherwise
+            append fresh to entries
+        end when
     end when
     give build prepared with tokens being tokens, layout being layout, ready being true,
         complaint being ""
@@ -317,7 +343,8 @@ end paragraph
 
 public render-source receives source as text, page-data as render-context, root as text
     returns render-result begin paragraph
-    give render-at-depth with source being source, page-data being page-data, root being root, depth being 0
+    give render-at-depth with source being source, page-data being page-data,
+        files being (server-files with root being root), depth being 0
 end paragraph
 
 
@@ -325,30 +352,36 @@ end paragraph
 
 public render-file receives name as text, page-data as render-context, root as text
     returns render-result begin paragraph
-    give render-cached with name being name, page-data being page-data, root being root, depth being 0
+    give render-path with name being name, page-data being page-data,
+        files being (server-files with root being root), depth being 0
 end paragraph
 
 
-!!! --- Render a template from the cache, including its layout and includes.
-!!!
-!!! The same walk as render-at-depth, but starting from tokens that were
-!!! already parsed rather than from text that has to be. A page with a layout
-!!! and a partial costs three timestamp checks instead of three reads and
-!!! three parses.
+!!! Render one trusted template tree with no shared state. The native
+!!! compiler can lower local arrays of records but cannot store a shared
+!!! array in a module global. Layouts and includes use this same traversal.
+public render-isolated receives name as text, page-data as render-context, root as text
+    returns render-result begin paragraph
+    variable empty as array of cached-template is []
+    value files is build render-files with root being root, entries being empty,
+        frozen being false, retain being false
+    give render-path with name being name, page-data being page-data, files being files, depth being 0
+end paragraph
 
-render-cached receives name as text, page-data as render-context, root as text, depth as number
+
+render-path receives name as text, page-data as render-context, files as render-files, depth as number
     returns render-result begin paragraph
     when depth is greater than nesting-limit then
         give failed-render with complaint being "templates nest more than "
-            plus (nesting-limit becomes text) plus " deep; this is a cycle"
+            plus (Convert.i64-to-text with nesting-limit) plus " deep; this is a cycle"
     end when
-    value ready is prepare with name being name, root being root
+    value ready is prepare-file with name being name, files being files
     when not ready.ready then
         give failed-render with complaint being ready.complaint
     end when
 
     value inner is render-range with tokens being ready.tokens, start-at being 0,
-        upto being the length of ready.tokens, page-data being page-data, root being root,
+        upto being the length of ready.tokens, page-data being page-data, files being files,
         depth being depth
     when not inner.rendered then
         give inner
@@ -357,12 +390,12 @@ render-cached receives name as text, page-data as render-context, root as text, 
         give inner
     end when
 
-    value shell is prepare with name being ready.layout, root being root
+    value shell is prepare-file with name being ready.layout, files being files
     when not shell.ready then
         give failed-render with complaint being shell.complaint
     end when
     give render-with-slot with tokens being shell.tokens, inner being inner.text-out,
-        page-data being page-data, root being root, depth being depth plus 1
+        page-data being page-data, files being files, depth being depth plus 1
 end paragraph
 
 
@@ -383,18 +416,18 @@ end paragraph
 !!! Text rather than a cached path, so it takes the slower route: tokenise,
 !!! render, and splice a layout if one is named. Used by tests and by anything
 !!! holding a template it did not read from a file. A page served from disk
-!!! goes through render-cached instead.
+!!! goes through render-path instead.
 
-render-at-depth receives source as text, page-data as render-context, root as text, depth as number
+render-at-depth receives source as text, page-data as render-context, files as render-files, depth as number
     returns render-result begin paragraph
     when depth is greater than nesting-limit then
         give failed-render with complaint being "templates nest more than "
-            plus (nesting-limit becomes text) plus " deep; this is a cycle"
+            plus (Convert.i64-to-text with nesting-limit) plus " deep; this is a cycle"
     end when
 
     value tokens is tokenize with source being source
     value inner is render-range with tokens being tokens, start-at being 0, upto being the length of tokens,
-        page-data being page-data, root being root, depth being depth
+        page-data being page-data, files being files, depth being depth
     when not inner.rendered then
         give inner
     end when
@@ -403,12 +436,12 @@ render-at-depth receives source as text, page-data as render-context, root as te
     when wrapper equals "" then
         give inner
     end when
-    value shell is prepare with name being wrapper, root being root
+    value shell is prepare-file with name being wrapper, files being files
     when not shell.ready then
         give failed-render with complaint being shell.complaint
     end when
     give render-with-slot with tokens being shell.tokens, inner being inner.text-out,
-        page-data being page-data, root being root, depth being depth plus 1
+        page-data being page-data, files being files, depth being depth plus 1
 end paragraph
 
 
@@ -425,10 +458,10 @@ end paragraph
 
 
 render-with-slot receives tokens as array of template-token, inner as text,
-    page-data as render-context, root as text, depth as number returns render-result begin paragraph
+    page-data as render-context, files as render-files, depth as number returns render-result begin paragraph
     when depth is greater than nesting-limit then
         give failed-render with complaint being "templates nest more than "
-            plus (nesting-limit becomes text) plus " deep; this is a cycle"
+            plus (Convert.i64-to-text with nesting-limit) plus " deep; this is a cycle"
     end when
 
     value total is the length of tokens
@@ -442,12 +475,12 @@ render-with-slot receives tokens as array of template-token, inner as text,
     end when
 
     value before is render-range with tokens being tokens, start-at being 0, upto being slot,
-        page-data being page-data, root being root, depth being depth
+        page-data being page-data, files being files, depth being depth
     when not before.rendered then
         give before
     end when
     value after is render-range with tokens being tokens, start-at being slot plus 1, upto being total,
-        page-data being page-data, root being root, depth being depth
+        page-data being page-data, files being files, depth being depth
     when not after.rendered then
         give after
     end when
@@ -469,7 +502,7 @@ end paragraph
 
 
 render-range receives tokens as array of template-token, start-at as number, upto as number,
-    page-data as render-context, root as text, depth as number returns render-result begin paragraph
+    page-data as render-context, files as render-files, depth as number returns render-result begin paragraph
     variable out as text is ""
     variable index as number is start-at
     repeat while index is less than upto
@@ -491,8 +524,8 @@ render-range receives tokens as array of template-token, start-at as number, upt
             !!! Only meaningful inside a layout, where it was already filled.
             set index to index plus 1
         otherwise when kind equals "include" then
-            value done is render-cached with name being token.body, page-data being page-data,
-                root being root, depth being depth plus 1
+            value done is render-path with name being token.body, page-data being page-data,
+                files being files, depth being depth plus 1
             when not done.rendered then
                 give done
             end when
@@ -508,9 +541,9 @@ render-range receives tokens as array of template-token, start-at as number, upt
             value branch is when taken
                 give (render-range with tokens being tokens, start-at being index plus 1,
                     upto being (when spans.1 is at least 0 give spans.1 otherwise give spans.0 end when),
-                    page-data being page-data, root being root, depth being depth)
+                    page-data being page-data, files being files, depth being depth)
                 otherwise give (render-else with tokens being tokens, spans being spans,
-                    page-data being page-data, root being root, depth being depth)
+                    page-data being page-data, files being files, depth being depth)
             end when
             when not branch.rendered then
                 give branch
@@ -524,7 +557,7 @@ render-range receives tokens as array of template-token, start-at as number, upt
             end when
             value repeated is render-loop with tokens being tokens, header being token.body,
                 start-at being index plus 1, upto being spans.0, page-data being page-data,
-                root being root, depth being depth
+                files being files, depth being depth
             when not repeated.rendered then
                 give repeated
             end when
@@ -543,12 +576,12 @@ end paragraph
 
 
 render-else receives tokens as array of template-token, spans as tuple of (number, number),
-    page-data as render-context, root as text, depth as number returns render-result begin paragraph
+    page-data as render-context, files as render-files, depth as number returns render-result begin paragraph
     when spans.1 is less than 0 then
         give build render-result with text-out being "", rendered being true, complaint being ""
     end when
     give render-range with tokens being tokens, start-at being spans.1 plus 1, upto being spans.0,
-        page-data being page-data, root being root, depth being depth
+        page-data being page-data, files being files, depth being depth
 end paragraph
 
 
@@ -589,7 +622,7 @@ end paragraph
 !!! says so rather than quietly rendering zero times.
 
 render-loop receives tokens as array of template-token, header as text, start-at as number, upto as number,
-    page-data as render-context, root as text, depth as number returns render-result begin paragraph
+    page-data as render-context, files as render-files, depth as number returns render-result begin paragraph
     value binder is nil.std.text::trim with s being (before-first with input being header, separator being " in ")
     value source-name is nil.std.text::trim with s being (after-first with input being header, separator being " in ")
     when binder equals "" or source-name equals "" then
@@ -607,7 +640,7 @@ render-loop receives tokens as array of template-token, header as text, start-at
         set inner to with-flag with page-data being inner, name being binder plus ".last",
             held being position equals (the length of rows) minus 1
         value piece is render-range with tokens being tokens, start-at being start-at, upto being upto,
-            page-data being inner, root being root, depth being depth
+            page-data being inner, files being files, depth being depth
         when not piece.rendered then
             give piece
         end when

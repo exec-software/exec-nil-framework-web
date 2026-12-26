@@ -1,0 +1,41 @@
+book nilweb.tests.isolated_render
+
+read nil.std.testing
+read nil.std.text
+read everything from nilweb.template.context
+read everything from nilweb.template.render
+
+main returns number begin paragraph
+    variable page is empty-context with nothing
+    set page to with-number with page-data being page, name being "title", amount being 42
+    set page to with-value with page-data being page, name being "heading", content being "<b>α</b> & β"
+    set page to with-value with page-data being page, name being "site", content being "nil-web"
+    value whole is render-isolated with name being "page.nilhtml", page-data being page, root being "tests/templates"
+    expect whole.rendered
+    expect (nil.std.text::contains with s being whole.text-out, needle being "<title>42</title>")
+    expect (nil.std.text::contains with s being whole.text-out, needle being "<nav>nil-web</nav>")
+    expect (nil.std.text::contains with s being whole.text-out, needle being "<h1>&lt;b&gt;α&lt;/b&gt; &amp; β</h1>")
+
+    set page to with-value with page-data being page, name being "who", content being "Ada"
+    set page to with-flag with page-data being page, name being "signed-in", held being true
+    variable trail is no-rows with nothing
+    set trail to add-row with rows being trail,
+        one-row being (row-with with one-row being (new-row with nothing), name being "name", content being "home")
+    set trail to add-row with rows being trail,
+        one-row being (row-with with one-row being (new-row with nothing), name being "name", content being "posts")
+    set page to with-rows with page-data being page, name being "trail", rows being trail
+    value wrapped is render-isolated with name being "blocky-page.nilhtml", page-data being page, root being "tests/templates"
+    expect wrapped.rendered
+    expect (nil.std.text::contains with s being wrapped.text-out, needle being "Hello Ada")
+    expect not (nil.std.text::contains with s being wrapped.text-out, needle being "Sign in")
+    expect (nil.std.text::contains with s being wrapped.text-out, needle being "[home][posts]")
+
+    value cycle is render-isolated with name being "cycle.nilhtml", page-data being page, root being "tests/templates"
+    expect not cycle.rendered
+    expect (nil.std.text::contains with s being cycle.complaint, needle being "10 deep")
+    expect not (render-isolated with name being "slotless.nilhtml", page-data being page, root being "tests/templates").rendered
+    expect not (render-isolated with name being "missing.nyhtml", page-data being page, root being "tests/templates").rendered
+    expect not (render-isolated with name being "../outside-root.txt", page-data being page, root being "tests/templates").rendered
+    say "Isolated template checks passed"
+    give 0
+end paragraph
