@@ -1,0 +1,100 @@
+# nil-web
+
+Build server-rendered websites and HTTP endpoints in
+[Matrix](https://github.com/exec-software/exec-nil-framework). nil-web
+matches requests to named handlers, renders `.nilhtml` pages, and serves
+static files. A handler takes a request record and returns a response, so
+you can test application behavior without opening a socket.
+
+## Run the example
+
+Use a NIL SDK with the socket, random, rooted file snapshot, and binary text
+APIs. The [CI workflow](.github/workflows/test.yml) pins a compatible
+[framework revision](https://github.com/exec-software/exec-nil-framework/tree/93515c3d4c2b6e0e7c3b870eb283fce26392d613).
+To build it from source, follow the
+[SDK build guide](https://github.com/exec-software/exec-nil-framework/blob/93515c3d4c2b6e0e7c3b870eb283fce26392d613/docs/getting-started/index.md)
+at that revision.
+
+The shell scripts look for `../exec-nil-framework/sdk` by default. If the
+SDK is elsewhere, set `NIL_SDK` to the directory containing `nilcompiler`,
+`nilinterpreter`, and `nilstd/`. Run these commands from this repository in
+a POSIX shell.
+
+```sh
+./scripts/demo.sh
+./scripts/serve.sh
+```
+
+The first command prints responses to sample requests. The second starts
+the example on [127.0.0.1:8080](http://127.0.0.1:8080/). In another terminal,
+try a route with a path parameter.
+
+```sh
+curl -fsS http://127.0.0.1:8080/hello/Ada
+```
+
+The server returns `<h1>Hello, Ada</h1>`. Try [the posts page](http://127.0.0.1:8080/posts)
+to see a layout and a loop, then press **Ctrl+C** in the server terminal
+to stop it.
+
+## Follow a request
+
+Start in [the example application](src/main.matrix). Its `demo-routes`
+table connects the path above to a handler.
+
+```matrix
+set routes to get-route with routes being routes, pattern being "/hello/:name", handler being "hello"
+```
+
+1. [Middleware](src/nilweb/middleware/chain.matrix) runs guards before
+   dispatch. The example checks the host and limits the body to 64 KiB.
+2. The [router](src/nilweb/routing/router.matrix) captures `Ada` as `name`.
+   The application dispatches `hello` to `hello-page`, which HTML-escapes it.
+3. Finishers add response headers. The [server](src/nilweb/server/engine.matrix)
+   writes the response and manages the connection.
+
+For pages with shared markup, see the [posts template](web/posts.nilhtml)
+and its [layout](web/layouts/main.nilhtml). Publish values through a
+[template context](src/nilweb/template/context.matrix). A tag such as
+`<%= post.title %>` reads an escaped value from that context. Template
+files are trusted application code.
+
+## Configure the server
+
+[nil.web.nildata](nil.web.nildata) configures the listener, virtual hosts,
+template and public directories, and optional logs. To edit templates while
+the example is running, enable timestamp checks and choose an alternate port.
+
+```sh
+NILWEB_RELOAD=1 NILWEB_PORT=9000 ./scripts/serve.sh
+```
+
+See the [HTTP and configuration reference](docs/http.md) for request limits,
+virtual host matching, session cookies, log flushing, and static file
+validation. The [session store](src/nilweb/session/session.matrix) lives
+in the server process. Multiple listeners do not share it.
+
+## Status
+
+The server handles HTTP/1.0 and HTTP/1.1 through the NIL interpreter.
+Socket I/O is nonblocking. Handlers and filesystem operations run
+synchronously on the event loop. A slow handler can delay other requests.
+
+Use a separate TLS terminator for HTTPS. This profile excludes HTTP/2,
+automatic response compression, reverse proxying, and native networking.
+The [platform checks](https://github.com/exec-software/exec-nil-framework-web/actions/workflows/test.yml)
+exercise the interpreter on Linux, Windows, and Intel and Apple Silicon
+macOS against the pinned framework source. They cover that source build
+only.
+
+## Run the tests
+
+```sh
+./scripts/test.sh
+```
+
+The [unit suite](tests/run-tests.matrix) runs in the interpreter. The
+[platform harness](scripts/test-platform.py) also exercises loopback HTTP,
+request framing, deadlines, and [static file behavior](tests/test_static_snapshot.py).
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support Execute Software](https://ko-fi.com/execsoftware) · [MIT license](LICENSE)

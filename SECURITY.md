@@ -12,7 +12,7 @@ There is no guaranteed response-time SLA.
 
 ## Current scope
 
-The [README](README.md#status) records the tested interpreter profile and known
+The [README](readme.md#status) records the tested interpreter profile and known
 gaps. Treat those limits as part of the current implementation; a passing test
 suite is not a claim of production readiness or support for every execution
 route and platform.
