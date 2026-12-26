@@ -59,6 +59,20 @@ and its [layout](web/layouts/main.nilhtml). Publish values through a
 `<%= post.title %>` reads an escaped value from that context. Template
 files are trusted application code.
 
+## Render a page without the server
+
+For a desktop view, call [`render-isolated`](src/nilweb/template/render.matrix)
+(`render_isolated` in Ny) with the same `name`, `page-data`, and `root` as
+`render-file`. Each call reads the trusted template, layouts, and includes
+from disk. It leaves the server cache untouched and shares the server’s
+escaping, control flow, and error reporting.
+
+The [standalone example](tests/isolated-render.matrix) runs under the
+interpreter and as a native executable. The shared server cache still
+requires the interpreter. With a native-capable SDK in `NIL_SDK`, run
+`./tests/test-isolated-render.sh` to check both routes and verify cache
+isolation in the interpreter.
+
 ## Configure the server
 
 [nil.web.nildata](nil.web.nildata) configures the listener, virtual hosts,

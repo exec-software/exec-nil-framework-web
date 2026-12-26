@@ -14,6 +14,7 @@
 book nilweb.template.context
 
 read nil.std.text
+read nil.std.core
 
 
 public binding begin record
@@ -67,7 +68,7 @@ end paragraph
 
 public with-number receives page-data as render-context, name as text, amount as number
     returns render-context begin paragraph
-    give with-value with page-data being page-data, name being name, content being (amount becomes text)
+    give with-value with page-data being page-data, name being name, content being (Convert.i64-to-text with amount)
 end paragraph
 
 
