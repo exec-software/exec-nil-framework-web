@@ -6,6 +6,8 @@ matches requests to named handlers, renders `.nilhtml` pages, and serves
 static files. A handler takes a request record and returns a response, so
 you can test application behavior without opening a socket.
 
+[Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
+
 ## Run the example
 
 Use a NIL SDK with the socket, random, rooted file snapshot, and binary text
@@ -97,4 +99,4 @@ The [unit suite](tests/run-tests.matrix) runs in the interpreter. The
 [platform harness](scripts/test-platform.py) also exercises loopback HTTP,
 request framing, deadlines, and [static file behavior](tests/test_static_snapshot.py).
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support Execute Software](https://ko-fi.com/execsoftware) · [MIT license](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Contributors](contributors.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
