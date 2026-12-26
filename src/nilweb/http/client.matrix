@@ -1,0 +1,345 @@
+!!! One bounded HTTP/1.1 request on a numeric IPv4 loopback socket or over
+!!! certificate-verified HTTPS. The transport follows no redirects. A response
+!!! decoder or the caller owns HTTP response framing and body limits.
+!!!
+!!! Each poll performs at most one send and one receive, without touching
+!!! NIL's shared watch registration or readiness queue. The caller drives
+!!! polls from its existing event loop and can cancel at any point.
+
+book nilweb.http.client
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.net.socket
+read nil.std.text
+read everything from nilweb.http.headers
+
+constant chunk-size as number is 65536
+constant request-limit as number is 1048576
+constant header-limit as number is 16384
+constant target-limit as number is 4096
+constant max-timeout-ms as number is 2147483647
+
+public http-client begin record
+    field live as boolean
+    field handle as number
+    field connecting as boolean
+    field phase as text
+    field peer-name as text
+    field peer-port as number
+    field trust-file as text
+    field resolver as number
+    field addresses as array of text
+    field address-index as number
+    field attempt-until as number
+    field deadline-ms as number
+    field outgoing as text
+    field sent as number
+    field terminal-kind as text
+    field complaint as text
+end record
+
+public client-poll begin record
+    !!! pending, bytes, eof, error, or cancelled. Terminal outcomes persist.
+    field kind as text
+    field bytes as text
+    field complaint as text
+end record
+
+letter-or-digit receives octet as number returns boolean begin paragraph
+    give (octet is at least 48 and octet is at most 57)
+        or (octet is at least 65 and octet is at most 90)
+        or (octet is at least 97 and octet is at most 122)
+end paragraph
+
+hex-octet receives octet as number returns boolean begin paragraph
+    give (octet is at least 48 and octet is at most 57)
+        or (octet is at least 65 and octet is at most 70)
+        or (octet is at least 97 and octet is at most 102)
+end paragraph
+
+valid-target receives target as text returns boolean begin paragraph
+    value width is the length of target
+    when width equals 0 or width is greater than target-limit then give no end when
+    when not (nil.std.text::starts_with with target, "/")
+        or (nil.std.text::starts_with with target, "//") then give no end when
+    value punctuation is "!$&'()*+,-./:;=?@_~"
+    variable offset as number is 0
+    repeat while offset is less than width
+        value octet is nil.std.text::byte_at with target, offset
+        when octet equals 37 then
+            when not (hex-octet with (nil.std.text::byte_at with target, offset plus 1))
+                or not (hex-octet with (nil.std.text::byte_at with target, offset plus 2)) then give no end when
+            set offset to offset plus 3
+            continue repeating
+        end when
+        when not (letter-or-digit with octet) then
+            value glyph is nil.std.text::substring with target, offset, 1
+            when (nil.std.text::index_of with punctuation, glyph) is less than 0 then give no end when
+        end when
+        set offset to offset plus 1
+    end repeat
+    give yes
+end paragraph
+
+valid-name receives name as text returns boolean begin paragraph
+    when name equals "" then give no end when
+    value punctuation is "!#$%&'*+-.^_`|~"
+    repeat for offset from 0 to (the length of name)
+        value octet is nil.std.text::byte_at with name, offset
+        when letter-or-digit with octet then continue repeating end when
+        value glyph is nil.std.text::substring with name, offset, 1
+        when (nil.std.text::index_of with punctuation, glyph) is less than 0 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+valid-value receives content as text returns boolean begin paragraph
+    repeat for offset from 0 to (the length of content)
+        value octet is nil.std.text::byte_at with content, offset
+        when (octet is less than 32 and octet does not equal 9) or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+controlled-field receives field-name as text returns boolean begin paragraph
+    value name is nil.std.text::to_lower with field-name
+    give name equals "host" or name equals "connection" or name equals "proxy-connection"
+        or name equals "transfer-encoding" or name equals "content-length" or name equals "trailer"
+        or name equals "te" or name equals "upgrade" or name equals "expect" or name equals "accept-encoding"
+end paragraph
+
+!!! Render a complete request with transport-owned framing and Host. Values
+!!! can contain spaces, tabs and opaque high bytes, never line breaks.
+render-client-request receives authority as text, method as text, target as text,
+    fields as array of header-field, body as text returns Result of text, text begin paragraph
+    when method does not equal "GET" and method does not equal "POST" and method does not equal "HEAD" then
+        give Result.Error holding "HTTP client supports GET, HEAD, and POST."
+    end when
+    when not (valid-target with target) then
+        give Result.Error holding "HTTP client needs an origin-form request target."
+    end when
+    when method does not equal "POST" and body does not equal "" then
+        give Result.Error holding "This HTTP client method does not carry a request body."
+    end when
+    when (the length of body) is greater than request-limit then
+        give Result.Error holding "HTTP client request exceeds 1 MiB."
+    end when
+    when (the length of fields) is greater than 64 then
+        give Result.Error holding "HTTP client request carries too many headers."
+    end when
+
+    value ending is crlf with nothing
+    variable head is method plus " " plus target plus " HTTP/1.1" plus ending
+        plus "Host: " plus authority plus ending
+        plus "Connection: close" plus ending plus "Accept-Encoding: identity" plus ending
+    when method equals "POST" then
+        set head to head plus "Content-Length: " plus ((the length of body) becomes text) plus ending
+    end when
+    repeat for each field-item in fields
+        when (the length of head) plus (the length of field-item.name) plus (the length of field-item.content) plus 6
+            is greater than header-limit then give Result.Error holding "HTTP client headers exceed 16 KiB." end when
+        when not (valid-name with field-item.name) or not (valid-value with field-item.content) then
+            give Result.Error holding "HTTP client request includes an invalid HTTP field."
+        end when
+        when controlled-field with field-item.name then
+            give Result.Error holding "HTTP client transport owns connection and framing fields."
+        end when
+        set head to head plus field-item.name plus ": " plus field-item.content plus ending
+    end repeat
+    when (the length of head) plus 2 plus (the length of body) is greater than request-limit then
+        give Result.Error holding "HTTP client request exceeds 1 MiB."
+    end when
+    give Result.Ok holding (head plus ending plus body)
+end paragraph
+
+public make-client-request receives port as number, method as text, target as text,
+    fields as array of header-field, body as text returns Result of text, text begin paragraph
+    when port is less than 1 or port is greater than 65535 then
+        give Result.Error holding "HTTP client port must be between 1 and 65535."
+    end when
+    give render-client-request with "127.0.0.1:" plus (port becomes text), method, target, fields, body
+end paragraph
+
+valid-peer receives host as text returns boolean begin paragraph
+    value width is the length of host
+    when width equals 0 or width is greater than 253 then give no end when
+    value ipv6 is nil.std.text::contains with host, ":"
+    repeat for offset from 0 to width
+        value octet is nil.std.text::byte_at with host, offset
+        when ipv6 and not (hex-octet with octet) and octet does not equal 58 and octet does not equal 46 then give no end when
+        when not ipv6 and not (letter-or-digit with octet) and octet does not equal 45 and octet does not equal 46 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! The Host field and TLS identity use the original peer name, independently
+!!! of the numeric address selected by DNS. The caller owns endpoint policy.
+public make-https-request receives host as text, port as number, method as text, target as text,
+    fields as array of header-field, body as text returns Result of text, text begin paragraph
+    when not (valid-peer with host) then give Result.Error holding "HTTPS client needs a DNS name or numeric IP address." end when
+    when port is less than 1 or port is greater than 65535 then
+        give Result.Error holding "HTTPS client port must be between 1 and 65535."
+    end when
+    variable authority is host
+    when nil.std.text::contains with host, ":" then set authority to "[" plus host plus "]" end when
+    when port does not equal 443 then set authority to authority plus ":" plus (port becomes text) end when
+    give render-client-request with authority, method, target, fields, body
+end paragraph
+
+client-state receives phase as text, handle as number, resolver as number, host as text, port as number,
+    ca-file as text, deadline as number, request as text returns http-client begin paragraph
+    give build http-client with live being yes, handle being handle, connecting being yes, phase being phase, resolver being resolver,
+        peer-name being host, peer-port being port, trust-file being ca-file, addresses being [],
+        address-index being 0, attempt-until being 0, deadline-ms being deadline, outgoing being request,
+        sent being 0, terminal-kind being "", complaint being ""
+end paragraph
+
+public start-client receives port as number, method as text, target as text,
+    fields as array of header-field, body as text, timeout-ms as number returns Result of http-client, text begin paragraph
+    when timeout-ms is less than 1 or timeout-ms is greater than max-timeout-ms then
+        give Result.Error holding "HTTP client timeout must be between 1 and 2147483647 milliseconds."
+    end when
+    value request is make-client-request with port, method, target, fields, body
+    when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+
+    value deadline-ms is (nil.std.datetime::monotonic_milliseconds with nothing) plus timeout-ms
+    consider nil.std.net::begin_numeric_connect with "127.0.0.1", port
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding handle then give Result.Ok holding (client-state with "local-connect", handle, 0, "", port, "", deadline-ms, (request.unwrap with nothing))
+    end consider
+end paragraph
+
+public start-https-client receives host as text, port as number, method as text, target as text,
+    fields as array of header-field, body as text, ca-file as text, timeout-ms as number returns Result of http-client, text begin paragraph
+    when timeout-ms is less than 1 or timeout-ms is greater than max-timeout-ms then
+        give Result.Error holding "HTTPS client timeout must be between 1 and 2147483647 milliseconds."
+    end when
+    value request is make-https-request with host, port, method, target, fields, body
+    when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+    value deadline-ms is (nil.std.datetime::monotonic_milliseconds with nothing) plus timeout-ms
+    consider nil.std.net::resolve_async with host
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding handle then give Result.Ok holding (client-state with "resolve", 0, handle, host, port, ca-file, deadline-ms, (request.unwrap with nothing))
+    end consider
+end paragraph
+
+report-poll receives kind as text, bytes as text, complaint as text returns client-poll begin paragraph
+    give build client-poll with kind being kind, bytes being bytes, complaint being complaint
+end paragraph
+
+end-client receives client as http-client, kind as text, complaint as text returns client-poll begin paragraph
+    when client.live then
+        when client.handle is greater than 0 then evaluate nil.std.net::close with client.handle end when
+        when client.resolver is greater than 0 then evaluate nil.std.net::cancel_resolve with client.resolver end when
+        set client.resolver to 0
+        set client.connecting to no
+        set client.live to no
+        set client.outgoing to ""
+        set client.terminal-kind to kind
+        set client.complaint to complaint
+    end when
+    give report-poll with client.terminal-kind, "", client.complaint
+end paragraph
+
+public cancel-client receives client as http-client returns nothing begin paragraph
+    evaluate end-client with client, "cancelled", ""
+end paragraph
+
+advance-https receives client as http-client, stamp as number returns client-poll begin paragraph
+    when client.phase equals "resolve" then
+        value observed is nil.std.net::poll_resolve with client.resolver
+        when observed.is-error with nothing then give end-client with client, "error", (observed.unwrap-error with nothing) end when
+        value addresses is observed.unwrap with nothing
+        when (the length of addresses) equals 0 then give report-poll with "pending", "", "" end when
+        evaluate nil.std.net::cancel_resolve with client.resolver
+        set client.resolver to 0
+        set client.addresses to addresses
+        set client.phase to "next-address"
+    end when
+    when client.phase equals "next-address" then
+        when client.address-index is at least (the length of client.addresses) then
+            give end-client with client, "error", "HTTPS client could not connect to the resolved peer."
+        end when
+        value address is client.addresses at client.address-index
+        set client.address-index to client.address-index plus 1
+        value opened is nil.std.net::begin_numeric_connect with address, client.peer-port
+        when opened.is-error with nothing then give report-poll with "pending", "", "" end when
+        set client.handle to opened.unwrap with nothing
+        set client.attempt-until to stamp plus 1000
+        set client.phase to "https-connect"
+    end when
+    when client.phase equals "https-connect" then
+        value progress is nil.std.net::poll_connect with client.handle
+        when progress.is-error with nothing then
+            evaluate nil.std.net::close with client.handle
+            set client.handle to 0
+            set client.phase to "next-address"
+            give report-poll with "pending", "", ""
+        end when
+        when (progress.unwrap with nothing) equals 0 then
+            when stamp is at least client.attempt-until and client.address-index is less than (the length of client.addresses) then
+                evaluate nil.std.net::close with client.handle
+                set client.handle to 0
+                set client.phase to "next-address"
+            end when
+            give report-poll with "pending", "", ""
+        end when
+        value started is nil.std.net::begin_tls with client.handle, client.peer-name, client.trust-file
+        when started.is-error with nothing then give end-client with client, "error", (started.unwrap-error with nothing) end when
+        set client.phase to "handshake"
+    end when
+    when client.phase equals "handshake" then
+        value progress is nil.std.net::poll_tls with client.handle
+        when progress.is-error with nothing then give end-client with client, "error", (progress.unwrap-error with nothing) end when
+        when (progress.unwrap with nothing) equals 0 then give report-poll with "pending", "", "" end when
+        set client.phase to "exchange"
+        set client.connecting to no
+    end when
+    give report-poll with "pending", "", ""
+end paragraph
+
+public poll-client receives client as http-client returns client-poll begin paragraph
+    when not client.live then give report-poll with client.terminal-kind, "", client.complaint end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when stamp is at least client.deadline-ms then
+        give end-client with client, "error", "HTTP client request deadline expired."
+    end when
+
+    when client.phase equals "local-connect" then
+        value progress is nil.std.net::poll_connect with client.handle
+        when progress.is-error with nothing then give end-client with client, "error", (progress.unwrap-error with nothing) end when
+        when (progress.unwrap with nothing) equals 0 then give report-poll with "pending", "", "" end when
+        set client.phase to "exchange"
+        set client.connecting to no
+    end when
+    when client.phase does not equal "exchange" then
+        value advanced is advance-https with client, stamp
+        when client.phase does not equal "exchange" then give advanced end when
+    end when
+
+    value remaining is (the length of client.outgoing) minus client.sent
+    when remaining is greater than 0 then
+        value width is when remaining is greater than chunk-size give chunk-size otherwise give remaining end when
+        value part is nil.std.text::substring with client.outgoing, client.sent, width
+        value progress is nil.std.net::send_some with client.handle, part, 0
+        when progress.is-error with nothing then give end-client with client, "error", (progress.unwrap-error with nothing) end when
+        value sent is progress.unwrap with nothing
+        when sent is greater than 0 then set client.sent to client.sent plus sent end when
+        when sent does not equal remaining then give report-poll with "pending", "", "" end when
+        set client.outgoing to ""
+        set client.sent to 0
+    end when
+
+    consider nil.std.net::receive with client.handle, chunk-size
+        when Result.Error holding failure then give end-client with client, "error", failure
+        when Result.Ok holding count then begin block
+            when count equals 0 then give end-client with client, "eof", "" end when
+            when count is less than 0 then give report-poll with "pending", "", "" end when
+            consider nil.std.net::received with nothing
+                when Result.Error holding failure then give end-client with client, "error", failure
+                when Result.Ok holding bytes then give report-poll with "bytes", bytes, ""
+            end consider
+        end block
+    end consider
+end paragraph

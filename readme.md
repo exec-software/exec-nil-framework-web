@@ -76,14 +76,25 @@ virtual host matching, session cookies, log flushing, and static file
 validation. The [session store](src/nilweb/session/session.matrix) lives
 in the server process. Multiple listeners do not share it.
 
+## Make a client request
+
+The [HTTP client](src/nilweb/http/client.matrix) sends a single request over
+loopback HTTP or certificate-verified HTTPS. Poll it from your event loop,
+then pass response bytes to the [response decoder](src/nilweb/http/response_framing.matrix).
+For server-sent events, feed the decoded body to the [event stream parser](src/nilweb/http/sse.matrix).
+
+See [client setup and limits](docs/http.md#outbound-http-and-https) for SDK
+requirements, certificate trust, cancellation, and the loopback test.
+
 ## Status
 
 The server handles HTTP/1.0 and HTTP/1.1 through the NIL interpreter.
 Socket I/O is nonblocking. Handlers and filesystem operations run
 synchronously on the event loop. A slow handler can delay other requests.
 
-Use a separate TLS terminator for HTTPS. This profile excludes HTTP/2,
-automatic response compression, reverse proxying, and native networking.
+For inbound HTTPS, run a TLS terminator in front of the server. The server
+profile excludes HTTP/2, automatic response compression, reverse proxying,
+and native networking.
 The [platform checks](https://github.com/exec-software/exec-nil-framework-web/actions/workflows/test.yml)
 exercise the interpreter on Linux, Windows, and Intel and Apple Silicon
 macOS against the pinned framework source. They cover that source build

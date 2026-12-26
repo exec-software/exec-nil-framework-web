@@ -1,0 +1,344 @@
+!!! Incremental HTTP/1 response framing (RFC 9112 sections 4 through 7).
+!!! Feed raw socket bytes and signal EOF explicitly. The final response head
+!!! is published once, decoded body bytes are streamed in order, and surplus
+!!! belongs to the caller. No socket, timeout, redirection or content decoding
+!!! is owned here. Trailers are validated and discarded.
+book nilweb.http.response_framing
+
+read nil.std.core
+read nil.std.text
+read everything from nilweb.http.headers
+read counted-size, bounded-size, trim-ows, valid-field-line, valid-extensions from nilweb.http.framing
+read before-first, after-first, split-on from nilweb.text.scan
+
+public response-decoder begin record
+    field body-limit as number
+    field head-only as boolean
+    field phase as text
+    field pending-line as text
+    field status as number
+    field candidate-status as number
+    field version as text
+    field fields as array of header-field
+    field head-bytes as number
+    field interim-heads as number
+    field control-bytes as number
+    field trailer-bytes as number
+    field body-bytes as number
+    field remaining as number
+    field failure as text
+end record
+
+public response-batch begin record
+    field head-ready as boolean
+    field status as number
+    field fields as array of header-field
+    field body as text
+    field complete as boolean
+    field surplus as text
+    field failure as text
+end record
+
+constant maximum-body as number is 536870912
+constant maximum-fragment as number is 65536
+constant maximum-line as number is 8192
+constant maximum-head as number is 65536
+constant maximum-trailers as number is 16384
+constant maximum-chunk-control as number is 1048576
+
+new-decoder receives body-limit as number, head-only as boolean returns response-decoder begin paragraph
+    value valid is body-limit is at least 0 and body-limit is at most maximum-body
+    value phase is when valid give "status" otherwise give "failed" end when
+    value failure is when valid give "" otherwise give "HTTP response body limit must be between 0 and 512 MiB." end when
+    give build response-decoder with body-limit being body-limit, head-only being head-only,
+        phase being phase, pending-line being "", status being 0, candidate-status being 0,
+        version being "", fields being [], head-bytes being 0, interim-heads being 0,
+        control-bytes being 0, trailer-bytes being 0, body-bytes being 0, remaining being 0, failure being failure
+end paragraph
+
+!!! One response to a request that can carry a body. Upgrades and successful
+!!! CONNECT tunnels are outside this decoder's contract.
+public make-response-decoder receives body-limit as number returns response-decoder begin paragraph
+    give new-decoder with body-limit, no
+end paragraph
+
+!!! A response to HEAD has no body even when its fields describe one.
+public make-head-response-decoder returns response-decoder begin paragraph
+    give new-decoder with 0, yes
+end paragraph
+
+line-read begin record
+    field next-offset as number
+    field ready as boolean
+    field line as text
+    field failure as text
+end record
+
+take-line receives decoder as response-decoder, fragment as text, offset as number returns line-read begin paragraph
+    value lf is nil.std.text::index_of_from with fragment, newline, offset
+    value ending is when lf is at least 0 give lf otherwise give (the length of fragment) end when
+    value width is ending minus offset
+    when (the length of decoder.pending-line) plus width is greater than maximum-line plus 1 then
+        give build line-read with next-offset being offset, ready being no, line being "", failure being "HTTP response line exceeds 8 KiB."
+    end when
+    value buffer is decoder.pending-line plus (nil.std.text::substring with fragment, offset, width)
+    value size is the length of buffer
+    value cr is nil.std.text::index_of with buffer, (carriage-return with nothing)
+    when (cr is at least 0 and cr does not equal (size minus 1)) or (lf is at least 0 and cr is less than 0) then
+        give build line-read with next-offset being offset, ready being no, line being "", failure being "HTTP response lines must end with CRLF."
+    end when
+    when lf is less than 0 then
+        when cr is less than 0 and size is greater than maximum-line then
+            give build line-read with next-offset being offset, ready being no, line being "", failure being "HTTP response line exceeds 8 KiB."
+        end when
+        set decoder.pending-line to buffer
+        give build line-read with next-offset being ending, ready being no, line being "", failure being ""
+    end when
+    set decoder.pending-line to ""
+    give build line-read with next-offset being ending plus 1, ready being yes,
+        line being (nil.std.text::substring with buffer, 0, size minus 1), failure being ""
+end paragraph
+
+parse-status receives decoder as response-decoder, line as text returns text begin paragraph
+    value width is the length of line
+    value version is nil.std.text::substring with line, 0, 8
+    when width is less than 13 or (version does not equal "HTTP/1.0" and version does not equal "HTTP/1.1")
+        or (nil.std.text::byte_at with line, 8) does not equal 32
+        or (nil.std.text::byte_at with line, 12) does not equal 32 then
+        give "Invalid HTTP/1 response status line."
+    end when
+    value code is bounded-size with (nil.std.text::substring with line, 9, 3), 10, 599
+    when not code.valid or code.oversized or code.amount is less than 100 then give "Invalid HTTP response status code." end when
+    repeat for index from 13 to width
+        value octet is nil.std.text::byte_at with line, index
+        when (octet is less than 32 and octet does not equal 9) or octet equals 127 then
+            give "Invalid HTTP response reason phrase."
+        end when
+    end repeat
+    set decoder.version to version
+    set decoder.candidate-status to code.amount
+    set decoder.phase to "fields"
+    give ""
+end paragraph
+
+!!! Keep decimal syntax and equality exact even when fields only describe a
+!!! representation (HEAD and 304), where no body-size limit applies.
+canonical-length receives raw as text returns text begin paragraph
+    value digits is trim-ows with raw
+    value checked is bounded-size with digits, 10, 0
+    when not checked.valid then give "" end when
+    value width is the length of digits
+    variable index as number is 0
+    repeat while index is less than width minus 1
+        when (nil.std.text::byte_at with digits, index) does not equal 48 then stop repeating end when
+        set index to index plus 1
+    end repeat
+    give nil.std.text::substring with digits, index, width minus index
+end paragraph
+
+finish-head receives decoder as response-decoder returns text begin paragraph
+    value code is decoder.candidate-status
+    value lengths is field-values with decoder.fields, "content-length"
+    value encodings is field-values with decoder.fields, "transfer-encoding"
+    value has-length is (the length of lengths) is greater than 0
+    value has-transfer is (the length of encodings) is greater than 0
+    when code equals 101 then give "HTTP protocol upgrade is unsupported." end when
+    when has-length and has-transfer then give "HTTP response has both Content-Length and Transfer-Encoding." end when
+    when code is less than 200 or code equals 204 then
+        when has-length or has-transfer then give "Body framing is forbidden on this HTTP status." end when
+    end when
+    when code is less than 200 then
+        when decoder.interim-heads is at least 8 then give "HTTP response has too many informational heads." end when
+        set decoder.interim-heads to decoder.interim-heads plus 1
+        set decoder.fields to []
+        set decoder.phase to "status"
+        give ""
+    end when
+
+    variable declared as text is ""
+    repeat for each group in lengths
+        repeat for each item in (split-on with group, ",")
+            value canonical is canonical-length with item
+            when canonical equals "" then give "Invalid HTTP response Content-Length." end when
+            when declared does not equal "" and declared does not equal canonical then
+                give "Conflicting HTTP response Content-Length values."
+            end when
+            set declared to canonical
+        end repeat
+    end repeat
+
+    when has-transfer then
+        when (the length of encodings) does not equal 1 or decoder.version equals "HTTP/1.0" then
+            give "Unsupported HTTP response Transfer-Encoding."
+        end when
+        value coding is nil.std.text::to_lower with (trim-ows with (encodings at 0))
+        when coding does not equal "chunked" then give "Unsupported HTTP response Transfer-Encoding." end when
+    end when
+
+    when decoder.head-only or code equals 204 or code equals 304 then
+        set decoder.phase to "done"
+    otherwise when has-transfer then
+        set decoder.phase to "chunk-size"
+    otherwise when has-length then
+        value length-value is bounded-size with declared, 10, decoder.body-limit
+        when length-value.oversized then give "HTTP response exceeds its body limit." end when
+        set decoder.remaining to length-value.amount
+        set decoder.phase to when decoder.remaining equals 0 give "done" otherwise give "fixed" end when
+    otherwise
+        set decoder.phase to "until-close"
+    end when
+    set decoder.status to code
+    give ""
+end paragraph
+
+read-header-line receives decoder as response-decoder, line as text returns text begin paragraph
+    set decoder.head-bytes to decoder.head-bytes plus (the length of line) plus 2
+    when decoder.head-bytes is greater than maximum-head then give "HTTP response headers exceed 64 KiB." end when
+    when decoder.phase equals "status" then give parse-status with decoder, line end when
+    when line equals "" then give finish-head with decoder end when
+    when (the length of decoder.fields) is at least 128 then give "HTTP response has too many header fields." end when
+    when not (valid-field-line with line) then give "Invalid HTTP response header field." end when
+    value name is before-first with line, ":"
+    value contents is trim-ows with (after-first with line, ":")
+    append (build header-field with name being name, content being contents) to decoder.fields
+    give ""
+end paragraph
+
+read-chunk-line receives decoder as response-decoder, line as text returns text begin paragraph
+    set decoder.control-bytes to decoder.control-bytes plus (the length of line) plus 2
+    when decoder.control-bytes is greater than maximum-chunk-control then give "HTTP response chunk framing exceeds 1 MiB." end when
+    when decoder.phase equals "trailers" then
+        set decoder.trailer-bytes to decoder.trailer-bytes plus (the length of line) plus 2
+        when decoder.trailer-bytes is greater than maximum-trailers then give "HTTP response trailers exceed 16 KiB." end when
+        when line equals "" then
+            set decoder.phase to "done"
+            give ""
+        end when
+        when not (valid-field-line with line) then give "Invalid HTTP response trailer field." end when
+        value name is nil.std.text::to_lower with (before-first with line, ":")
+        when name equals "content-length" or name equals "transfer-encoding" then give "HTTP response trailer redefines framing." end when
+        give ""
+    end when
+
+    variable numeral as text is line
+    when (nil.std.text::index_of with line, ";") is at least 0 then
+        set numeral to trim-ows with (before-first with line, ";")
+        value numeral-width is the length of numeral
+        when not (nil.std.text::starts_with with line, numeral) then give "Invalid HTTP response chunk length." end when
+        value extensions is nil.std.text::substring with line, numeral-width, (the length of line) minus numeral-width
+        when not (valid-extensions with extensions) then give "Invalid HTTP response chunk extension." end when
+    end when
+    value counted is bounded-size with numeral, 16, decoder.body-limit minus decoder.body-bytes
+    when not counted.valid then give "Invalid HTTP response chunk length." end when
+    when counted.oversized then give "HTTP response exceeds its body limit." end when
+    set decoder.remaining to counted.amount
+    set decoder.phase to when counted.amount equals 0 give "trailers" otherwise give "chunk-content" end when
+    give ""
+end paragraph
+
+join-output receives pieces as array of text returns text begin paragraph
+    when (the length of pieces) equals 0 then give "" end when
+    variable current is pieces
+    repeat while (the length of current) is greater than 1
+        variable joined as array of text is []
+        variable index as number is 0
+        repeat while index is less than (the length of current)
+            when index plus 1 is less than (the length of current) then
+                append ((current at index) plus (current at (index plus 1))) to joined
+            otherwise
+                append (current at index) to joined
+            end when
+            set index to index plus 2
+        end repeat
+        set current to joined
+    end repeat
+    give current at 0
+end paragraph
+
+batch-for receives decoder as response-decoder, head-ready as boolean, body as text, surplus as text returns response-batch begin paragraph
+    value fields is when decoder.status is greater than 0 give decoder.fields otherwise give (no-headers with nothing) end when
+    give build response-batch with head-ready being head-ready, status being decoder.status,
+        fields being fields, body being body, complete being (decoder.phase equals "done"),
+        surplus being surplus, failure being decoder.failure
+end paragraph
+
+fail-response receives decoder as response-decoder, detail as text returns response-batch begin paragraph
+    set decoder.phase to "failed"
+    set decoder.failure to detail
+    set decoder.pending-line to ""
+    give batch-for with decoder, no, "", ""
+end paragraph
+
+public feed-response receives decoder as response-decoder, fragment as text returns response-batch begin paragraph
+    when decoder.phase equals "failed" then give batch-for with decoder, no, "", "" end when
+    value width is the length of fragment
+    when width is greater than maximum-fragment then give fail-response with decoder, "HTTP response fragment exceeds 64 KiB." end when
+    value prior-status is decoder.status
+    variable offset as number is 0
+    variable body-pieces as array of text is []
+    repeat while offset is less than width and decoder.phase does not equal "done"
+        value phase is decoder.phase
+        when phase equals "status" or phase equals "fields" or phase equals "chunk-size" or phase equals "trailers" then
+            value row is take-line with decoder, fragment, offset
+            when row.failure does not equal "" then give fail-response with decoder, row.failure end when
+            set offset to row.next-offset
+            when row.ready then
+                value detail is when phase equals "status" or phase equals "fields"
+                    give read-header-line with decoder, row.line
+                    otherwise give read-chunk-line with decoder, row.line end when
+                when detail does not equal "" then give fail-response with decoder, detail end when
+            end when
+        otherwise
+            consider phase
+                when "chunk-ending" then begin block
+                    value expected is when decoder.remaining equals 2 give 13 otherwise give 10 end when
+                    when (nil.std.text::byte_at with fragment, offset) does not equal expected then
+                        give fail-response with decoder, "HTTP response chunk must end with CRLF."
+                    end when
+                    set offset to offset plus 1
+                    set decoder.remaining to decoder.remaining minus 1
+                    set decoder.control-bytes to decoder.control-bytes plus 1
+                    when decoder.control-bytes is greater than maximum-chunk-control then
+                        give fail-response with decoder, "HTTP response chunk framing exceeds 1 MiB."
+                    end when
+                    when decoder.remaining equals 0 then set decoder.phase to "chunk-size" end when
+                end block
+                otherwise begin block
+                    when phase does not equal "until-close" and
+                         ((phase does not equal "fixed" and phase does not equal "chunk-content") or decoder.remaining is at most 0) then
+                        give fail-response with decoder, "Invalid HTTP response decoder state."
+                    end when
+                    variable amount is width minus offset
+                    when phase does not equal "until-close" and amount is greater than decoder.remaining then
+                        set amount to decoder.remaining
+                    end when
+                    when amount is greater than decoder.body-limit minus decoder.body-bytes then
+                        give fail-response with decoder, "HTTP response exceeds its body limit."
+                    end when
+                    append (nil.std.text::substring with fragment, offset, amount) to body-pieces
+                    set offset to offset plus amount
+                    set decoder.body-bytes to decoder.body-bytes plus amount
+                    when phase does not equal "until-close" then
+                        set decoder.remaining to decoder.remaining minus amount
+                        when decoder.remaining equals 0 then
+                            when phase equals "fixed" then
+                                set decoder.phase to "done"
+                            otherwise
+                                set decoder.phase to "chunk-ending"
+                                set decoder.remaining to 2
+                            end when
+                        end when
+                    end when
+                end block
+            end consider
+        end when
+    end repeat
+    give batch-for with decoder, (prior-status equals 0 and decoder.status is greater than 0),
+        (join-output with body-pieces), (nil.std.text::substring with fragment, offset, width minus offset)
+end paragraph
+
+public finish-response receives decoder as response-decoder returns response-batch begin paragraph
+    when decoder.phase equals "until-close" then set decoder.phase to "done" end when
+    when decoder.phase equals "done" or decoder.phase equals "failed" then give batch-for with decoder, no, "", "" end when
+    give fail-response with decoder, "HTTP response ended before framing was complete."
+end paragraph

@@ -23,7 +23,7 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[1]
-UNIT_CHECKS = 1128
+UNIT_CHECKS = 1151  # Includes 16 response framing and 7 event stream checks.
 WIRE_CHECKS = 38  # Includes the real first-byte deadline check.
 STATIC_CHECKS = 15
 WIRE_ORACLE_CHECKS = 16
